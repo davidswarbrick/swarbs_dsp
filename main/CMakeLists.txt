@@ -1,3 +1,3 @@
-set(SOURCES dsp.cpp WM8978.cpp reverb.cpp)
+set(SOURCES main.cpp WM8978.cpp FaustSawtooth.cpp)
 idf_component_register(SRCS ${SOURCES}
                     INCLUDE_DIRS "")
