@@ -1183,7 +1183,7 @@ class FAUST_API MapUI : public UI, public PathBuilder
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "driver/i2s.h"
+#include "driver/i2s_std.h"
 
 /************************** BEGIN audio.h *****************************
  FAUST Architecture File
@@ -1303,9 +1303,10 @@ class audio {
 
 #define MULT_S32 2147483647
 #define DIV_S32 4.6566129e-10
-#define clip(sample) std::max(-MULT_S32, std::min(MULT_S32, ((int32_t)(sample * MULT_S32))));
+#define clip(sample) std::max(-MULT_S32, std::min(MULT_S32, ((int)(sample * MULT_S32))));
 
 #define AUDIO_MAX_CHAN 2
+#define I2S_SAMPLE_RATE     (48000) 
 
 class esp32audio : public audio {
     
@@ -1320,6 +1321,8 @@ class esp32audio : public audio {
         TaskHandle_t fHandle;
         dsp* fDSP;
         bool fRunning;
+        i2s_chan_handle_t tx_handle;
+        i2s_chan_handle_t rx_handle;
     
         template <int INPUTS, int OUTPUTS>
         void audioTask()
@@ -1329,8 +1332,13 @@ class esp32audio : public audio {
                     // Read from the card
                     int32_t samples_data_in[AUDIO_MAX_CHAN*fBufferSize];
                     size_t bytes_read = 0;
-                    i2s_read((i2s_port_t)0, &samples_data_in, AUDIO_MAX_CHAN*sizeof(float)*fBufferSize, &bytes_read, portMAX_DELAY);
-                    
+                    esp_err_t ret = ESP_OK;
+                    // i2s_read((i2s_port_t)0, &samples_data_in, AUDIO_MAX_CHAN*sizeof(float)*fBufferSize, &bytes_read, portMAX_DELAY);
+                    ret = i2s_channel_read(rx_handle, &samples_data_in, AUDIO_MAX_CHAN*fBufferSize, &bytes_read, 1000);
+                    if (ret != ESP_OK) {
+                        printf("i2s read failed");
+                        abort();
+                    }
                     // Convert and copy inputs
                     if (INPUTS == AUDIO_MAX_CHAN) {
                         // if stereo
@@ -1366,8 +1374,13 @@ class esp32audio : public audio {
                 }
                 
                 // Write to the card
-                size_t bytes_written = 0;
-                i2s_write((i2s_port_t)0, &samples_data_out, AUDIO_MAX_CHAN*sizeof(float)*fBufferSize, &bytes_written, portMAX_DELAY);
+                size_t bytes_write= 0;
+                esp_err_t ret = ESP_OK;
+                ret = i2s_channel_write(tx_handle, &samples_data_out, AUDIO_MAX_CHAN*sizeof(float)*fBufferSize, &bytes_write, 1000);
+                if (ret != ESP_OK) {
+                    printf("i2s write failed");
+                    abort();
+                }
             }
             
             // Task has to deleted itself beforee returning
@@ -1417,69 +1430,96 @@ class esp32audio : public audio {
         fOutChannel(nullptr),
         fHandle(nullptr),
         fDSP(nullptr),
-        fRunning(false)
-        {
-            i2s_pin_config_t pin_config;
-        #if TTGO_TAUDIO
-            pin_config = {
-                .bck_io_num = 33,
-                .ws_io_num = 25,
-                .data_out_num = 26,
-                .data_in_num = 27
+        fRunning(false) {
+            i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+            // .dma_desc_num = 6, .dma_frame_num = 240,
+            // Allocate both tx and rx channel at the same time for full-duplex mode.
+            ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle, &rx_handle));
+            i2s_std_config_t std_cfg = {
+                .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(I2S_SAMPLE_RATE),
+                .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+                .gpio_cfg = {
+                    .mclk = GPIO_NUM_0,
+                    .bclk = GPIO_NUM_23,
+                    .ws = GPIO_NUM_25,
+                    .dout = GPIO_NUM_26,
+                    .din = GPIO_NUM_27,
+                    .invert_flags = {
+                        .mclk_inv = false,
+                        .bclk_inv = false,
+                        .ws_inv = false,
+                    },
+                },
             };
-        #elif A1S_BOARD
-            pin_config = {
-                .bck_io_num = 27,
-                .ws_io_num = 26,
-                .data_out_num = 25,
-                .data_in_num = 35
-            };
-        #elif LYRA_T
-            pin_config = {
-                .bck_io_num = 5,
-                .ws_io_num = 25,
-                .data_out_num = 26,
-                .data_in_num = 35
-            };
-        #else // Default
-            pin_config = {
-                .bck_io_num = 33,
-                .ws_io_num = 25,
-                .data_out_num = 26,
-                .data_in_num = 27
-            };
-        #endif
-            
-        #if A1S_BOARD
-            i2s_config_t i2s_config = {
-                .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_RX),
-                .sample_rate = uint32_t(fSampleRate),
-                .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
-                .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
-                .communication_format = (i2s_comm_format_t)(I2S_COMM_FORMAT_I2S | I2S_COMM_FORMAT_I2S_MSB),
-                .intr_alloc_flags = ESP_INTR_FLAG_LEVEL3, // high interrupt priority
-                .dma_buf_count = 3,
-                .dma_buf_len = fBufferSize,
-                .use_apll = true
-            };
-        #else // default
-            i2s_config_t i2s_config = {
-                .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_RX),
-                .sample_rate = uint32_t(fSampleRate),
-                .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
-                .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
-                .communication_format = (i2s_comm_format_t)(I2S_COMM_FORMAT_I2S | I2S_COMM_FORMAT_I2S_MSB),
-                .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1, // high interrupt priority
-                .dma_buf_count = 3,
-                .dma_buf_len = fBufferSize,
-                .use_apll = false
-            };
-        #endif
-            i2s_driver_install((i2s_port_t)0, &i2s_config, 0, nullptr);
-            i2s_set_pin((i2s_port_t)0, &pin_config);
-            PIN_FUNC_SELECT(PERIPHS_IO_MUX_GPIO0_U, FUNC_GPIO0_CLK_OUT1);
-            REG_WRITE(PIN_CTRL, 0xFFFFFFF0);
+            std_cfg.clk_cfg.mclk_multiple = I2S_MCLK_MULTIPLE_256;
+            // Initialise the channels
+            ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle, &std_cfg));
+            ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle, &std_cfg));
+            ESP_ERROR_CHECK(i2s_channel_enable(tx_handle));
+            ESP_ERROR_CHECK(i2s_channel_enable(rx_handle));
         }
+        // {
+        //     i2s_pin_config_t pin_config;
+        // #if TTGO_TAUDIO
+        //     pin_config = {
+        //         .bck_io_num = 33,
+        //         .ws_io_num = 25,
+        //         .data_out_num = 26,
+        //         .data_in_num = 27
+        //     };
+        // #elif A1S_BOARD
+        //     pin_config = {
+        //         .bck_io_num = 27,
+        //         .ws_io_num = 26,
+        //         .data_out_num = 25,
+        //         .data_in_num = 35
+        //     };
+        // #elif LYRA_T
+        //     pin_config = {
+        //         .bck_io_num = 5,
+        //         .ws_io_num = 25,
+        //         .data_out_num = 26,
+        //         .data_in_num = 35
+        //     };
+        // #else // Default
+        //     pin_config = {
+        //         .bck_io_num = 33,
+        //         .ws_io_num = 25,
+        //         .data_out_num = 26,
+        //         .data_in_num = 27
+        //     };
+        // #endif
+            
+        // #if A1S_BOARD
+        //     i2s_config_t i2s_config = {
+        //         .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_RX),
+        //         .sample_rate = uint32_t(fSampleRate),
+        //         .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
+        //         .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
+        //         .communication_format = (i2s_comm_format_t)(I2S_COMM_FORMAT_I2S | I2S_COMM_FORMAT_I2S_MSB),
+        //         .intr_alloc_flags = ESP_INTR_FLAG_LEVEL3, // high interrupt priority
+        //         .dma_buf_count = 3,
+        //         .dma_buf_len = fBufferSize,
+        //         .use_apll = true
+        //     };
+        // #else // default
+        //     i2s_config_t i2s_config = {
+        //         .mode = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX | I2S_MODE_RX),
+        //         .sample_rate = uint32_t(fSampleRate),
+        //         .bits_per_sample = I2S_BITS_PER_SAMPLE_32BIT,
+        //         .channel_format = I2S_CHANNEL_FMT_RIGHT_LEFT,
+        //         .communication_format = (i2s_comm_format_t)(I2S_COMM_FORMAT_I2S | I2S_COMM_FORMAT_I2S_MSB),
+        //         .intr_alloc_flags = ESP_INTR_FLAG_LEVEL1, // high interrupt priority
+        //         .dma_buf_count = 3,
+        //         .dma_buf_len = fBufferSize,
+        //         .use_apll = false
+        //     };
+        // #endif
+        //     i2s_driver_install((i2s_port_t)0, &i2s_config, 0, nullptr);
+        //     i2s_set_pin((i2s_port_t)0, &pin_config);
+        //     PIN_FUNC_SELECT(PERIPHS_IO_MUX_GPIO0_U, FUNC_GPIO0_CLK_OUT1);
+        //     REG_WRITE(PIN_CTRL, 0xFFFFFFF0);
+        // }
     
         virtual ~esp32audio()
         {

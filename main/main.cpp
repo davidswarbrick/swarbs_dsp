@@ -48,9 +48,9 @@ extern "C" {
 WM8978 wm8978;   // create an instance of WM8978 class for the audio codec 
 void app_main() { 
   
-    init_i2s();
-    ESP_ERROR_CHECK(i2s_channel_enable(tx_handle));
-    ESP_ERROR_CHECK(i2s_channel_enable(rx_handle));
+    // init_i2s();
+    // ESP_ERROR_CHECK(i2s_channel_enable(tx_handle));
+    // ESP_ERROR_CHECK(i2s_channel_enable(rx_handle));
 
     wm8978.init();            // WM8978 codec initialisation
     wm8978.addaCfg(1,1);      // enable the adc and the dac
