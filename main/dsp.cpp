@@ -20,8 +20,9 @@
 #define DIV_S16 3.0518509e-5 // 1/MULT+S16
 #define clip(sample) std::max(-MULT_S16, std::min(MULT_S16, ((int)(sample * MULT_S16))));
 
-#define DMA_BUFF_SIZE 240 * 2 * 16 / 8 // dma_frame_num * slot_num * slot_bit_width /8 = 960 bytes
-#define NUM_BUFFERS 2
+#define DMA_BUFF_SIZE (240 * 2 * 16 / 8) // dma_frame_num * slot_num * slot_bit_width /8 = 960 bytes
+#define CHUNK_BYTES DMA_BUFF_SIZE        // process one DMA buffer (5ms @ 48kHz) at a time
+#define CHUNK_SAMPLES (CHUNK_BYTES / sizeof(int16_t))
 
 // Sine wave example parameters 
 #define WAVE_FREQ_HZ    (200)  // test waveform frequency
@@ -32,59 +33,11 @@
 i2s_chan_handle_t tx_handle;
 i2s_chan_handle_t rx_handle;
 
-typedef struct {
-    uint8_t *start_ptr;
-    uint8_t buf_offset;
-} buffer_region;
-
-buffer_region input_buffer = {
-    .start_ptr = (uint8_t *) calloc(NUM_BUFFERS*DMA_BUFF_SIZE, 1),
-    .buf_offset= 0
-};
-
-buffer_region output_buffer = {
-    .start_ptr = (uint8_t *) calloc(NUM_BUFFERS*DMA_BUFF_SIZE, 1),
-    .buf_offset= 0
-};
-
-// I2S Callbacks
-
-static bool IRAM_ATTR rx_done(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx)
-{
-    buffer_region* buf = static_cast<buffer_region*>(user_ctx);
-    uint8_t * dest = buf->start_ptr + DMA_BUFF_SIZE * buf->buf_offset;
-    memcpy(dest, event->data, event->size);
-    buf->buf_offset++;
-    buf->buf_offset %= NUM_BUFFERS;
-    return false;
-}
-
-static bool IRAM_ATTR tx_done(i2s_chan_handle_t handle, i2s_event_data_t *event, void *user_ctx)
-{
-    buffer_region* buf = static_cast<buffer_region*>(user_ctx);
-    event->data = 
-    
-    uint8_t * dest =
-    memcpy(dest, , event->size);
-    buf->buf_offset++;
-    buf->buf_offset %= NUM_BUFFERS;
-    return false;
-}
-
-
-
-
-i2s_event_callbacks_t tx_callbacks = {
-    .on_recv = rx_done,
-    .on_recv_q_ovf = NULL,
-    .on_sent = NULL,
-    .on_send_q_ovf = NULL,
-};
-
 static void init_i2s(void)
 {
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
-    // .dma_desc_num = 6, .dma_frame_num = 240,
+    chan_cfg.dma_frame_num = 240; // 240 frames = 5ms @ 48kHz, sets DMA_BUFF_SIZE
+    chan_cfg.dma_desc_num = 3;    // fewer queued DMA buffers = lower worst-case latency
     // Allocate both tx and rx channel at the same time for full-duplex mode.
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &tx_handle, &rx_handle));
     i2s_std_config_t std_cfg = {
@@ -107,7 +60,6 @@ static void init_i2s(void)
     // Initialise the channels
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle, &std_cfg));
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle, &std_cfg));
-    ESP_ERROR_CHECK(i2s_channel_register_event_callback(rx_handle, &tx_callbacks, &input_buffer));
 }
 
 
@@ -172,40 +124,42 @@ static void process(float ** inSlot, float ** outSlot, int buffer_size)
 
 static void delay(void *args)
 {
-    size_t delay_samples = (size_t) (DELAY_MS * (I2S_SAMPLE_RATE/1000));
-    float dry_wet = (float) DRY_WET_RATIO;
-    // Set up stereo buffers.
-    int16_t *input_buf = (int16_t *)calloc(BUFFER_SIZE,sizeof(int16_t));
-    int16_t *process_buf = (int16_t *)calloc(3*BUFFER_SIZE,sizeof(int16_t));
-    int16_t *output_buf = (int16_t *)calloc(BUFFER_SIZE,sizeof(int16_t));
-    printf("input: %p, process: %p, output: %p\n",input_buf, process_buf, output_buf);
-    if (!input_buf || !process_buf || !output_buf) {
+    const float wet = (float) DRY_WET_RATIO;
+    // Circular delay line holding DELAY_MS of interleaved stereo samples.
+    const size_t delay_line_len = DELAY_MS * (I2S_SAMPLE_RATE/1000) * 2;
+    int16_t *delay_line = (int16_t *)calloc(delay_line_len, sizeof(int16_t));
+    // One DMA buffer's worth of samples, processed in place.
+    int16_t *io_buf = (int16_t *)calloc(CHUNK_SAMPLES, sizeof(int16_t));
+    if (!delay_line || !io_buf) {
         printf("No memory for data buffers");
         abort();
     }
     esp_err_t ret = ESP_OK;
+    size_t pos = 0;
     size_t bytes_read = 0;
     size_t bytes_write = 0;
-    printf("Buffers sized: %d, Delay start: %d Samples, Dry/Wet Ratio: %f \n",BUFFER_SIZE,delay_samples,dry_wet);
+    printf("Delay start: %d ms (%d samples), Dry/Wet Ratio: %f, Chunk: %d bytes\n", DELAY_MS, (int)(delay_line_len/2), wet, CHUNK_BYTES);
     while (1) {
         /* Read sample data from ADC */
-        ret = i2s_channel_read(rx_handle, input_buf, BUFFER_SIZE, &bytes_read, 1000);
+        ret = i2s_channel_read(rx_handle, io_buf, CHUNK_BYTES, &bytes_read, 1000);
         if (ret != ESP_OK) {
             printf("i2s read failed");
             abort();
         }
-        std::memcpy(&process_buf[0], &input_buf[0], BUFFER_SIZE*sizeof(int16_t));
-
-        // Output (2-3 BUFFER_SIZE) is the final delay_samples of the last input buffer (1-BUFFER_SIZE)
-        std::memcpy(&process_buf[2*BUFFER_SIZE], &process_buf[2*BUFFER_SIZE-delay_samples], delay_samples*sizeof(int16_t));
-        // Plus the remaining samples from the latest buffer
-        std::memcpy(&process_buf[2*BUFFER_SIZE+delay_samples], &process_buf[0], (BUFFER_SIZE-delay_samples)*sizeof(int16_t));
-        // Finally back up the current input buffer to the previous input buffer location.
-        std::memcpy(&process_buf[BUFFER_SIZE ] , &process_buf[0], BUFFER_SIZE*sizeof(int16_t));
-        // Copy final frame to output.
-        std::memcpy(&output_buf[0], &process_buf[2*BUFFER_SIZE], BUFFER_SIZE*sizeof(int16_t));
-        /* Write sample data to DAC */
-        ret = i2s_channel_write(tx_handle, output_buf, BUFFER_SIZE, &bytes_write, 1000);
+        /* Mix each incoming sample with the sample from DELAY_MS ago,
+         * then store the dry sample in the delay line for later. */
+        size_t n_samples = bytes_read / sizeof(int16_t);
+        for (size_t i = 0; i < n_samples; i++) {
+            int16_t dry = io_buf[i];
+            io_buf[i] = (int16_t)((1.0f - wet) * (float)dry + wet * (float)delay_line[pos]);
+            delay_line[pos] = dry;
+            pos++;
+            if (pos == delay_line_len) {
+                pos = 0;
+            }
+        }
+        /* Write sample data to DAC, only as many bytes as were read */
+        ret = i2s_channel_write(tx_handle, io_buf, bytes_read, &bytes_write, 1000);
         if (ret != ESP_OK) {
             printf("i2s write failed");
             abort();
@@ -244,23 +198,25 @@ static void reverb(void *args)
             abort();
         }
 
+        // i2s_channel_read counts bytes: 4 bytes per stereo frame (2x int16).
+        int frames = bytes_read / (2 * sizeof(int16_t));
         // Convert signed 16 to float(32).
-        for (int i = 0; i< BUFFER_SIZE-1; i++){
+        for (int i = 0; i< frames; i++){
             inSlot[0][i] = (float)samples_data_buf[i*2]*DIV_S16;
             inSlot[1][i] = (float)samples_data_buf[i*2+1]*DIV_S16;
         }
-        
-        process(inSlot, outSlot, BUFFER_SIZE);
-        // comb_filter(inSlot[0], outSlot[0], BUFFER_SIZE, I2S_SAMPLE_RATE,5,0.7);
-        // comb_filter(inSlot[1], outSlot[1], BUFFER_SIZE, I2S_SAMPLE_RATE,20,0.7);
+
+        process(inSlot, outSlot, frames);
+        // comb_filter(inSlot[0], outSlot[0], frames, I2S_SAMPLE_RATE,5,0.7);
+        // comb_filter(inSlot[1], outSlot[1], frames, I2S_SAMPLE_RATE,20,0.7);
         // Convert from float back to u16.
-        for (int i = 0; i< BUFFER_SIZE-1; i++){
+        for (int i = 0; i< frames; i++){
             samples_data_buf[i*2] = clip(outSlot[0][i]);
             samples_data_buf[i*2+1] = clip(outSlot[1][i]);
         }
 
-        /* Write sample data to DAC */
-        ret = i2s_channel_write(tx_handle, samples_data_buf, BUFFER_SIZE, &bytes_write, 1000);
+        /* Write sample data to DAC, only as many bytes as were read */
+        ret = i2s_channel_write(tx_handle, samples_data_buf, bytes_read, &bytes_write, 1000);
         if (ret != ESP_OK) {
             printf("i2s write failed");
             abort();
